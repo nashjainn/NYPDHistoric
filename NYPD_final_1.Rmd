@@ -1,0 +1,255 @@
+---
+title: "NYPD Shooting Incident Analysis (2006–2024)"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+# Project goal
+
+Analyse the historic **NYPD Shooting Incident Data** (2006–2024) reproducibly:
+import the raw CSV directly from NYC Open Data, tidy the variables that need
+fixing, produce visualisations, fit one model that predicts whether an
+incident is fatat.
+
+# Step 1: Import (reproducible)
+
+```{r libraries}
+library(tidyverse)
+library(lubridate)
+library(scales)
+```
+
+```{r import}
+url <- "https://data.cityofnewyork.us/api/views/833y-fsy8/rows.csv?accessType=DOWNLOAD"
+nypd_raw <- read_csv(url)
+dim(nypd_raw)
+```
+
+# Step 2: Tidy and transform
+
+## Raw Data Snapshot
+
+```{r raw-summary}
+glimpse(nypd_raw)
+```
+
+## Cleaning the data
+
+```{r tidy}
+valid_ages <- c("<18", "18-24", "25-44", "45-64", "65+")
+
+nypd <- nypd_raw %>%
+  mutate(
+    OCCUR_DATE = mdy(OCCUR_DATE),
+    HOUR       = hour(OCCUR_TIME),
+    YEAR       = year(OCCUR_DATE),
+    across(c(PERP_AGE_GROUP, PERP_SEX, PERP_RACE,
+             VIC_AGE_GROUP, VIC_SEX, VIC_RACE),
+           ~ na_if(.x, "(null)") %>% na_if("UNKNOWN")),
+    PERP_AGE_GROUP = if_else(PERP_AGE_GROUP %in% valid_ages,
+                             PERP_AGE_GROUP, NA_character_),
+    VIC_AGE_GROUP  = if_else(VIC_AGE_GROUP  %in% valid_ages,
+                             VIC_AGE_GROUP,  NA_character_),
+    BORO           = factor(BORO),
+    PERP_AGE_GROUP = factor(PERP_AGE_GROUP, levels = valid_ages),
+    VIC_AGE_GROUP  = factor(VIC_AGE_GROUP,  levels = valid_ages),
+    PERP_SEX       = factor(PERP_SEX),
+    VIC_SEX        = factor(VIC_SEX),
+    PERP_RACE      = factor(PERP_RACE),
+    VIC_RACE       = factor(VIC_RACE),
+    STATISTICAL_MURDER_FLAG = as.logical(STATISTICAL_MURDER_FLAG)
+  ) %>%
+  select(-X_COORD_CD, -Y_COORD_CD, -Lon_Lat,
+         -LOC_OF_OCCUR_DESC, -LOC_CLASSFCTN_DESC, -LOCATION_DESC,
+         -JURISDICTION_CODE)
+
+head(nypd)
+```
+
+## Missing-data plan
+
+```{r missing}
+nypd %>%
+  summarise(across(everything(), ~ sum(is.na(.x)))) %>%
+  pivot_longer(everything(), names_to = "column", values_to = "n_missing") %>%
+  mutate(pct = n_missing / nrow(nypd)) %>%
+  arrange(desc(n_missing))
+```
+
+# Step 3: Visualisations and analysis
+
+## Visualisation 1: Incidents over time
+
+```{r yearly, fig.height=5}
+yearly <- nypd %>%
+  group_by(YEAR) %>%
+  summarise(incidents = n(),
+            murders   = sum(STATISTICAL_MURDER_FLAG), .groups = "drop")
+
+ggplot(yearly, aes(YEAR)) +
+  annotate("rect", xmin = 2019.5, xmax = 2021.5, ymin = -Inf, ymax = Inf,
+           alpha = 0.12, fill = "grey50") +
+  geom_line(aes(y = incidents, colour = "Total incidents"), linewidth = 1) +
+  geom_point(aes(y = incidents, colour = "Total incidents"), size = 2) +
+  geom_line(aes(y = murders,   colour = "Fatal incidents"), linewidth = 1) +
+  geom_point(aes(y = murders,  colour = "Fatal incidents"), size = 2) +
+  scale_colour_manual(values = c("Total incidents" = "#2c7fb8",
+                                 "Fatal incidents" = "#d7301f")) +
+  scale_x_continuous(breaks = seq(2006, 2024, 2)) +
+  labs(title = "NYPD shooting incidents per year, 2006-2024",
+       subtitle = "Shaded band marks the COVID-era spike (2020-2021)",
+       x = NULL, y = "Number of incidents", colour = NULL) +
+  theme_minimal() + theme(legend.position = "top")
+```
+
+
+## Visualisation 2: Borough comparison (raw vs per-capita)
+
+
+```{r boro, fig.height=4.5}
+nyc_pop <- tibble(
+  BORO     = c("BRONX", "BROOKLYN", "MANHATTAN", "QUEENS", "STATEN ISLAND"),
+  pop_2020 = c(1472654, 2736074, 1694251, 2405464, 495747)
+)
+
+boro <- nypd %>%
+  count(BORO, name = "incidents") %>%
+  left_join(nyc_pop, by = "BORO") %>%
+  mutate(per_100k = incidents / pop_2020 * 100000)
+
+p_count <- ggplot(boro, aes(reorder(BORO, incidents), incidents)) +
+  geom_col(fill = "#41b6c4") +
+  geom_text(aes(label = comma(incidents)), hjust = -0.1, size = 3.2) +
+  coord_flip() +
+  scale_y_continuous(labels = comma, expand = expansion(mult = c(0, 0.15))) +
+  labs(title = "Raw counts", x = NULL, y = "Total incidents (2006-2024)") +
+  theme_minimal()
+
+p_rate <- ggplot(boro, aes(reorder(BORO, per_100k), per_100k)) +
+  geom_col(fill = "#df65b0") +
+  geom_text(aes(label = round(per_100k)), hjust = -0.1, size = 3.2) +
+  coord_flip() +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+  labs(title = "Per 100,000 residents (2020 census)",
+       x = NULL, y = "Cumulative incidents per 100k") +
+  theme_minimal()
+
+p_count
+p_rate
+```
+
+## Visualisation 3: Hour of day
+
+```{r hour, fig.height=4}
+hourly <- nypd %>%
+  count(HOUR) %>%
+  mutate(band = case_when(
+    HOUR < 6 | HOUR >= 20 ~ "Night (8pm-6am)",
+    HOUR < 8 | HOUR >= 16 ~ "Twilight",
+    TRUE                  ~ "Day (8am-4pm)"
+  ))
+
+ggplot(hourly, aes(HOUR, n, fill = band)) +
+  geom_col() +
+  scale_fill_manual(values = c("Night (8pm-6am)" = "#2c7fb8",
+                               "Twilight"        = "#fdae61",
+                               "Day (8am-4pm)"   = "#74c476")) +
+  scale_x_continuous(breaks = 0:23) +
+  labs(title = "Shootings by hour of day",
+       x = "Hour", y = "Total incidents", fill = NULL) +
+  theme_minimal()
+```
+
+
+
+## Model: Does victim age predict whether a shooting is fatal?
+
+Used Logistic Regression
+
+```{r model}
+model_df <- nypd %>%
+  filter(!is.na(VIC_AGE_GROUP)) %>%
+  mutate(murder = as.integer(STATISTICAL_MURDER_FLAG))
+
+mod <- glm(murder ~ VIC_AGE_GROUP + BORO + HOUR,
+           data = model_df, family = binomial)
+
+summary(mod)
+```
+
+```{r model-or}
+# Odds ratios with 95% confidence intervals
+or_table <- exp(cbind(OR = coef(mod), confint.default(mod)))
+round(or_table, 3)
+```
+
+```{r model-fit, fig.height=4.5}
+model_df$pred <- predict(mod, type = "response")
+
+fit_compare <- model_df %>%
+  group_by(VIC_AGE_GROUP) %>%
+  summarise(observed = mean(murder),
+            modeled  = mean(pred),
+            n        = n(), .groups = "drop") %>%
+  pivot_longer(c(observed, modeled), names_to = "type", values_to = "rate")
+
+ggplot(fit_compare, aes(VIC_AGE_GROUP, rate, fill = type)) +
+  geom_col(position = "dodge") +
+  geom_text(aes(label = sprintf("%.2f", rate)),
+            position = position_dodge(width = 0.9), vjust = -0.3, size = 3) +
+  scale_fill_manual(values = c(observed = "#d7301f", modeled = "#2c7fb8")) +
+  labs(title = "Fatality rate by victim age: observed vs fitted",
+       x = "Victim age group", y = "P(incident is fatal)", fill = NULL) +
+  theme_minimal()
+```
+
+
+# Step 4: Conclusions and bias
+
+## Headline findings
+
+1. NYC shootings declined by more than half from 2006 to 2018, then surged
+   back to 2006 levels in 2020-2021, then resumed declining.
+2. The Bronx is the per-capita hot-spot, not Brooklyn — though Brooklyn
+   leads in raw counts.
+3. Shootings are heavily nocturnal, peaking around 11 pm.
+4. Conditional on being shot, lethality rises monotonically with victim age —
+   65+ victims have ~2.9x the odds of dying as under-18 victims.
+
+## Sources of bias in the data
+
+- **Reporting bias** :every record here is an incident the NYPD recorded.
+  Unreported shootings never enter the data.
+- **Heavy perpetrator-side missingness** (~31%) almost certainly correlates
+  with whether a suspect was apprehended, not randomly with the shooting
+  population. Any analysis of perpetrator characteristics would be biased
+  toward incidents where suspects were caught.
+- **Policing-deployment selection bias**:where officers are deployed and
+  who gets stopped shapes what gets recorded.
+- **`STATISTICAL_MURDER_FLAG`** is an administrative classification, not a
+  verified clinical death record.
+- **2020 census denominator** distorts per-capita rates for years far from
+  2020, understating rates in growing boroughs and overstating them in
+  shrinking ones.
+
+## My personal bias and how I mitigated it
+
+Going in, I expected the COVID-era spike to be the dominant story and was
+prepared to frame it as historically unprecedented. Plotting the full
+2006-2024 range corrected that assumption — 2020 levels were comparable to
+2006, so the COVID surge was a return to an old normal, not a new high.
+
+I deliberately did not model perpetrator or victim race. With ~31%
+perpetrator-race missingness driven by arrest patterns, any race
+coefficients would measure policing geography rather than people. This is
+exactly the kind of algorithmic misuse the course ethics module warns
+against. I focused the model on victim age instead — a variable that is
+nearly completely observed and where the underlying mechanism (older bodies
+tolerate trauma worse) is medically grounded and not policing-mediated.
+
+```{r session-info}
+sessionInfo()
+```
